@@ -1,0 +1,338 @@
+{% extends "base.html" %}
+{% block title %}
+  {% if mode == 'preview' %}Review Booking Summary — TravelGo{% else %}Booking Summary {{ booking.booking_id }} — TravelGo{% endif %}
+{% endblock %}
+
+{% block extra_css %}
+<style>
+  .summary-layout {
+    margin-top: 34px;
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 22px;
+    align-items: start;
+  }
+
+  .panel {
+    padding: 26px;
+  }
+
+  .kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+    padding: 16px;
+    background: var(--surface-alt);
+    border-radius: var(--radius-sm);
+  }
+
+  .kv-label {
+    font-size: 0.76rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .kv-value {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: var(--navy);
+    margin-top: 2px;
+  }
+
+  .price-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 9px 0;
+    font-size: 0.95rem;
+    color: var(--text-muted);
+  }
+
+  .price-total {
+    border-top: 2px solid var(--border);
+    margin-top: 8px;
+    padding-top: 14px;
+    font-size: 1.25rem;
+    font-weight: 800;
+    color: var(--navy);
+  }
+
+  .receipt-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 20px 24px;
+    border-radius: var(--radius);
+    margin-top: 30px;
+    border: 1px solid var(--border);
+  }
+
+  .receipt-banner.confirmed {
+    background: var(--success-light);
+    border-color: #a7f3d0;
+    color: #065f46;
+  }
+
+  .receipt-banner.cancelled {
+    background: var(--danger-light);
+    border-color: #fecaca;
+    color: #991b1b;
+  }
+
+  @media (max-width: 840px) {
+    .summary-layout {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% if mode == 'preview' %}
+    <div style="margin-top: 28px;">
+      <a href="{{ url_for('search', type=travel_type, origin=item.origin, destination=item.destination, date=travel_date) }}" style="color: var(--primary); font-weight: 600; font-size: 0.92rem;">
+        &larr; Back to {{ travel_type|title }} Search Results
+      </a>
+      <h1 style="font-size: 1.75rem; margin-top: 8px;">Review &amp; Confirm Booking Summary</h1>
+      <p style="color: var(--text-muted); font-size: 0.94rem;">
+        Verify your itinerary and traveler details. Once confirmed, your reservation is written to DynamoDB and emailed via Amazon SNS.
+      </p>
+    </div>
+
+    <div class="summary-layout">
+      <div style="display: flex; flex-direction: column; gap: 20px;">
+        <div class="card panel">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span class="badge badge-primary">{{ travel_type }} Reservation</span>
+            {% if travel_type == 'hotel' %}
+              <span class="badge {% if item.tier == 'luxury' %}badge-luxury{% else %}badge-budget{% endif %}">{{ item.tier }} Tier</span>
+            {% endif %}
+          </div>
+
+          <h2 style="font-size: 1.35rem; margin-top: 10px;">{{ item.title }}</h2>
+          <div style="color: var(--text-muted); font-size: 0.92rem;">
+            Operated by <strong>{{ item.provider_name }}</strong>
+          </div>
+
+          <div class="kv-grid">
+            <div>
+              <div class="kv-label">{{ 'Location' if travel_type == 'hotel' else 'Route' }}</div>
+              <div class="kv-value">
+                {% if travel_type == 'hotel' %}{{ item.destination }}{% else %}{{ item.origin }} &rarr; {{ item.destination }}{% endif %}
+              </div>
+            </div>
+            <div>
+              <div class="kv-label">{{ 'Check-in Date' if travel_type == 'hotel' else 'Departure Date' }}</div>
+              <div class="kv-value">{{ travel_date }}</div>
+            </div>
+            <div>
+              <div class="kv-label">{{ 'Stay Duration' if travel_type == 'hotel' else 'Schedule' }}</div>
+              <div class="kv-value">
+                {% if travel_type == 'hotel' %}
+                  {{ nights }} Night{{ 's' if nights > 1 else '' }}
+                {% else %}
+                  {{ item.departure_time }} - {{ item.arrival_time }}
+                {% endif %}
+              </div>
+            </div>
+            <div>
+              <div class="kv-label">{{ 'Room / Tier' if travel_type == 'hotel' else ('Selected Seats' if travel_type == 'bus' else 'Cabin / Class') }}</div>
+              <div class="kv-value">
+                {% if travel_type == 'bus' %}
+                  {{ selected_seats|join(', ') if selected_seats else 'None selected' }}
+                {% elif travel_type == 'hotel' %}
+                  {{ item.room_type }}
+                {% else %}
+                  {{ cabin_choice }}
+                {% endif %}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card panel">
+          <h3 style="font-size: 1.15rem; margin-bottom: 14px;">Traveler &amp; Notification Details</h3>
+          <form id="confirmBookingForm" method="POST" action="{{ url_for('checkout', item_id=item.item_id) }}" style="display: flex; flex-direction: column; gap: 14px;">
+            <input type="hidden" name="origin" value="{{ item.origin }}" />
+            <input type="hidden" name="destination" value="{{ item.destination }}" />
+            <input type="hidden" name="date" value="{{ travel_date }}" />
+            <input type="hidden" name="checkout_date" value="{{ checkout_date }}" />
+            <input type="hidden" name="guests" value="{{ guests }}" />
+            <input type="hidden" name="seats" value="{{ selected_seats|join(',') }}" />
+            <input type="hidden" name="cabin" value="{{ cabin_choice }}" />
+
+            <div class="form-group">
+              <label class="form-label" for="passenger_name">Primary Passenger / Guest Name</label>
+              <input type="text" id="passenger_name" name="passenger_name" class="form-control" value="{{ session.get('user_name', '') }}" required />
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="contact_phone">Contact Phone</label>
+              <input type="tel" id="contact_phone" name="contact_phone" class="form-control" value="{{ session.get('user_phone', '') }}" />
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="special_notes">Special Requests (Optional)</label>
+              <input type="text" id="special_notes" name="special_notes" class="form-control" placeholder="e.g. Early check-in, aisle preference, vegetarian meal" />
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="card panel">
+        <h3 style="font-size: 1.18rem; margin-bottom: 12px;">Fare Summary</h3>
+        <div class="price-row">
+          <span>
+            {% if travel_type == 'hotel' %}
+              Room Rate ({{ nights }} night{{ 's' if nights > 1 else '' }})
+            {% else %}
+              Base Fare ({{ guests }} traveler{{ 's' if guests > 1 else '' }})
+            {% endif %}
+          </span>
+          <strong>${{ "%.2f"|format(subtotal) }}</strong>
+        </div>
+        <div class="price-row">
+          <span>Taxes &amp; Cloud Booking Fee (8%)</span>
+          <strong>${{ "%.2f"|format(taxes) }}</strong>
+        </div>
+        <div class="price-row price-total">
+          <span>Total Amount</span>
+          <span>${{ "%.2f"|format(total_amount) }}</span>
+        </div>
+
+        <div style="margin: 14px 0; padding: 12px; background: var(--info-light); border-radius: 10px; font-size: 0.84rem; color: #075985;">
+          Confirmation email will be sent to <strong>{{ session.get('user_email') }}</strong> via Amazon SNS.
+        </div>
+
+        <button type="submit" form="confirmBookingForm" class="btn btn-primary btn-lg" style="width: 100%;"
+                {% if travel_type == 'bus' and not selected_seats %}disabled{% endif %}>
+          Confirm Reservation &rarr;
+        </button>
+
+        {% if travel_type == 'bus' and not selected_seats %}
+          <p style="color: var(--danger); font-size: 0.84rem; margin-top: 8px; font-weight: 600;">
+            No bus seats selected. Please return to search and pick seats first.
+          </p>
+        {% endif %}
+      </div>
+    </div>
+
+  {% else %}
+    <!-- RECEIPT / BOOKING SUMMARY MODE -->
+    <div class="receipt-banner {% if booking.status == 'CONFIRMED' %}confirmed{% else %}cancelled{% endif %}">
+      <div>
+        <div style="font-size: 0.82rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">
+          Booking Reference: {{ booking.booking_id }}
+        </div>
+        <h1 style="font-size: 1.55rem; color: inherit; margin-top: 2px;">
+          {% if booking.status == 'CONFIRMED' %}
+            &#10003; Reservation Confirmed
+          {% else %}
+            &#10005; Reservation Cancelled
+          {% endif %}
+        </h1>
+      </div>
+      <div class="no-print" style="display: flex; gap: 10px; flex-wrap: wrap;">
+        <button type="button" class="btn btn-outline btn-sm" onclick="window.print()">&#128424; Print Summary</button>
+        <a href="{{ url_for('dashboard') }}" class="btn btn-primary btn-sm">My Bookings Dashboard</a>
+      </div>
+    </div>
+
+    <div class="summary-layout">
+      <div class="card panel">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span class="badge badge-primary">{{ booking.travel_type }}</span>
+          <span class="badge {% if booking.status == 'CONFIRMED' %}badge-success{% else %}badge-danger{% endif %}">
+            {{ booking.status }}
+          </span>
+        </div>
+
+        <h2 style="font-size: 1.4rem; margin-top: 12px;">{{ booking.title }}</h2>
+        <div style="color: var(--text-muted); font-size: 0.92rem;">
+          {{ booking.provider_name }} &bull; Booked on {{ booking.created_at }}
+        </div>
+
+        <div class="kv-grid">
+          <div>
+            <div class="kv-label">Passenger / Guest</div>
+            <div class="kv-value">{{ booking.passenger_name }}</div>
+          </div>
+          <div>
+            <div class="kv-label">Route / City</div>
+            <div class="kv-value">
+              {% if booking.travel_type == 'hotel' %}
+                {{ booking.destination }}
+              {% else %}
+                {{ booking.origin }} &rarr; {{ booking.destination }}
+              {% endif %}
+            </div>
+          </div>
+          <div>
+            <div class="kv-label">Travel / Check-in Date</div>
+            <div class="kv-value">{{ booking.travel_date }}</div>
+          </div>
+          <div>
+            <div class="kv-label">Schedule</div>
+            <div class="kv-value">{{ booking.departure_time }} &ndash; {{ booking.arrival_time }}</div>
+          </div>
+          <div>
+            <div class="kv-label">Selection Details</div>
+            <div class="kv-value">{{ booking.selection_label }}</div>
+          </div>
+          <div>
+            <div class="kv-label">Travelers / Guests</div>
+            <div class="kv-value">{{ booking.passengers_or_guests }}</div>
+          </div>
+        </div>
+
+        {% if booking.special_notes %}
+        <div style="margin-top: 16px; padding: 12px 14px; background: var(--surface-alt); border-radius: 10px; font-size: 0.9rem;">
+          <strong>Notes:</strong> {{ booking.special_notes }}
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="card panel">
+        <h3 style="font-size: 1.15rem; margin-bottom: 12px;">Payment &amp; Notification</h3>
+        <div class="price-row">
+          <span>Subtotal</span>
+          <strong>${{ "%.2f"|format(booking.subtotal) }}</strong>
+        </div>
+        <div class="price-row">
+          <span>Taxes &amp; Fees</span>
+          <strong>${{ "%.2f"|format(booking.taxes) }}</strong>
+        </div>
+        <div class="price-row price-total">
+          <span>{{ 'Refunded / Cancelled' if booking.status == 'CANCELLED' else 'Total Paid' }}</span>
+          <span>${{ "%.2f"|format(booking.total_amount) }}</span>
+        </div>
+
+        <div style="margin: 16px 0; padding: 12px; background: var(--surface-alt); border-radius: 10px; font-size: 0.85rem; color: var(--text-muted);">
+          <strong>Account Email:</strong> {{ booking.user_email }}<br />
+          <strong>Last Updated:</strong> {{ booking.updated_at }}
+        </div>
+
+        {% if booking.status == 'CONFIRMED' %}
+          <form method="POST" action="{{ url_for('cancel_booking', booking_id=booking.booking_id) }}"
+                onsubmit="return confirm('Cancel booking {{ booking.booking_id }}? This will release any reserved bus seats and send an Amazon SNS cancellation email.');"
+                class="no-print">
+            <button type="submit" class="btn btn-danger" style="width: 100%;">
+              Cancel This Booking
+            </button>
+          </form>
+        {% else %}
+          <a href="{{ url_for('search', type=booking.travel_type) }}" class="btn btn-outline no-print" style="width: 100%;">
+            Book Another {{ booking.travel_type|title }}
+          </a>
+        {% endif %}
+      </div>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

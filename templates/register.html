@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block title %}Create Account — TravelGo{% endblock %}
+
+{% block extra_css %}
+<style>
+  .auth-wrap {
+    max-width: 900px;
+    margin: 48px auto 0;
+    display: grid;
+    grid-template-columns: 1fr 1.1fr;
+    overflow: hidden;
+  }
+
+  .auth-aside {
+    background: linear-gradient(155deg, #0f172a 0%, #1d4ed8 100%);
+    color: #ffffff;
+    padding: 36px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 24px;
+  }
+
+  .auth-aside h2 {
+    color: #ffffff;
+    font-size: 1.65rem;
+    margin-bottom: 10px;
+  }
+
+  .auth-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 0.92rem;
+    color: #dbeafe;
+  }
+
+  .auth-form-panel {
+    padding: 36px;
+    background: #ffffff;
+  }
+
+  .form-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 20px;
+  }
+
+  @media (max-width: 760px) {
+    .auth-wrap {
+      grid-template-columns: 1fr;
+      margin-top: 24px;
+    }
+    .auth-aside { padding: 26px; }
+    .auth-form-panel { padding: 26px; }
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  <div class="card auth-wrap">
+    <div class="auth-aside">
+      <div>
+        <span class="badge" style="background: rgba(255,255,255,0.16); color: #fff; margin-bottom: 14px;">
+          TravelGo Cloud Member
+        </span>
+        <h2>Start booking smarter across every mode of travel.</h2>
+        <p style="color: #bfdbfe; font-size: 0.95rem;">
+          Your account is stored securely in Amazon DynamoDB and connected to Amazon SNS for instant itinerary alerts.
+        </p>
+      </div>
+
+      <ul class="auth-list">
+        <li>&#10003; Interactive bus seat selection &amp; instant locking</li>
+        <li>&#10003; Luxury &amp; budget hotel filtering in one view</li>
+        <li>&#10003; Real-time SNS confirmation &amp; cancellation emails</li>
+        <li>&#10003; Complete booking history &amp; one-click cancellation</li>
+      </ul>
+    </div>
+
+    <div class="auth-form-panel">
+      <h2 style="font-size: 1.5rem;">Create Your Account</h2>
+      <p style="color: var(--text-muted); font-size: 0.92rem; margin-top: 4px;">
+        Already registered? <a href="{{ url_for('login') }}" style="color: var(--primary); font-weight: 600;">Log in here</a>
+      </p>
+
+      <form method="POST" action="{{ url_for('register') }}" class="form-stack" onsubmit="return validateRegisterForm()">
+        <div class="form-group">
+          <label class="form-label" for="full_name">Full Name</label>
+          <input type="text" id="full_name" name="full_name" class="form-control" placeholder="Alex Morgan" required />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="email">Email Address (Used for SNS Alerts)</label>
+          <input type="email" id="email" name="email" class="form-control" placeholder="alex@example.com" required />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="phone">Phone Number</label>
+          <input type="tel" id="phone" name="phone" class="form-control" placeholder="+1 555-0148" />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="password">Password (min 6 chars)</label>
+          <input type="password" id="password" name="password" class="form-control" minlength="6" placeholder="••••••••" required />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="confirm_password">Confirm Password</label>
+          <input type="password" id="confirm_password" name="confirm_password" class="form-control" minlength="6" placeholder="••••••••" required />
+        </div>
+
+        <div id="regError" style="display: none; color: var(--danger); font-size: 0.88rem; font-weight: 600;"></div>
+
+        <button type="submit" class="btn btn-primary btn-lg" style="width: 100%; margin-top: 4px;">
+          Register Account
+        </button>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  function validateRegisterForm() {
+    const pw = document.getElementById("password").value;
+    const cpw = document.getElementById("confirm_password").value;
+    const err = document.getElementById("regError");
+    if (pw !== cpw) {
+      err.textContent = "Passwords do not match. Please verify.";
+      err.style.display = "block";
+      return false;
+    }
+    err.style.display = "none";
+    return true;
+  }
+</script>
+{% endblock %}

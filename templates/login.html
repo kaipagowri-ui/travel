@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Log In — TravelGo{% endblock %}
+
+{% block extra_css %}
+<style>
+  .login-wrap {
+    max-width: 460px;
+    margin: 56px auto 0;
+    padding: 36px;
+  }
+
+  .pw-row {
+    position: relative;
+  }
+
+  .pw-toggle {
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    color: var(--primary);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  <div class="card login-wrap">
+    <span class="badge badge-primary" style="margin-bottom: 12px;">Member Sign In</span>
+    <h1 style="font-size: 1.65rem; margin-bottom: 6px;">Welcome back to TravelGo</h1>
+    <p style="color: var(--text-muted); font-size: 0.92rem; margin-bottom: 22px;">
+      Log in to reserve seats, view your booking summaries, or manage trips.
+    </p>
+
+    <form method="POST" action="{{ url_for('login') }}" style="display: flex; flex-direction: column; gap: 16px;">
+      <input type="hidden" name="next" value="{{ request.args.get('next', '') }}" />
+
+      <div class="form-group">
+        <label class="form-label" for="email">Email Address</label>
+        <input type="email" id="email" name="email" class="form-control" placeholder="alex@example.com" required />
+      </div>
+
+      <div class="form-group">
+        <label class="form-label" for="password">Password</label>
+        <div class="pw-row">
+          <input type="password" id="password" name="password" class="form-control" placeholder="Enter your password" required style="padding-right: 64px;" />
+          <button type="button" class="pw-toggle" onclick="togglePassword()">Show</button>
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn-primary btn-lg" style="width: 100%; margin-top: 6px;">
+        Log In &rarr;
+      </button>
+    </form>
+
+    <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); text-align: center; font-size: 0.92rem; color: var(--text-muted);">
+      New to TravelGo?
+      <a href="{{ url_for('register') }}" style="color: var(--primary); font-weight: 600;">Create a free account</a>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  function togglePassword() {
+    const input = document.getElementById("password");
+    const btn = document.querySelector(".pw-toggle");
+    if (input.type === "password") {
+      input.type = "text";
+      btn.textContent = "Hide";
+    } else {
+      input.type = "password";
+      btn.textContent = "Show";
+    }
+  }
+</script>
+{% endblock %}
