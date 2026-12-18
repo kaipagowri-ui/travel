@@ -1,6 +1,6 @@
 """
 TravelGo - Full-Stack Cloud Travel Booking Platform
-Backend built with Python Flask and AWS Boto3 (DynamoDB, SNS, IAM Role, EC2).
+Backend built with Python Flask and SQLite.
 """
 
 from datetime import datetime, timezone
@@ -9,12 +9,11 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import uuid
+from contextlib import contextmanager
 from functools import wraps
 
-import boto3
-from boto3.dynamodb.conditions import Attr
-from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from flask import (
     Flask,
@@ -32,10 +31,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 load_dotenv()
 
 # ---------------------------------------------------------------------------
-# Application & AWS Configuration
+# Application & SQLite Configuration
 # ---------------------------------------------------------------------------
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "travelgo-cloud-secret-key-2026")
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "change-this-secret-key-before-production")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,76 +42,76 @@ logging.basicConfig(
 )
 logger = logging.getLogger("travelgo")
 
-AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
-SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "").strip()
-
-# DynamoDB Table Names
-USERS_TABLE_NAME = os.environ.get("DYNAMODB_USERS_TABLE", "TravelGo_Users")
-BOOKINGS_TABLE_NAME = os.environ.get("DYNAMODB_BOOKINGS_TABLE", "TravelGo_Bookings")
-HISTORY_TABLE_NAME = os.environ.get("DYNAMODB_HISTORY_TABLE", "TravelGo_History")
-
-# Storage mode: "aws" (default for EC2/IAM + DynamoDB + SNS) or "local" (in-memory dev testing)
-STORAGE_MODE = os.environ.get("STORAGE_MODE", "aws").strip().lower()
+# SQLite database file. On EC2, this is stored beside app.py unless overridden.
+DATABASE_PATH = os.environ.get(
+    "TRAVELGO_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "travelgo.db"),
+)
+STORAGE_MODE = "sqlite"
 
 # Service Fee / Tax Rate (8%)
 TAX_RATE = Decimal("0.08")
 
-# Local in-memory store used ONLY when STORAGE_MODE="local"
-_LOCAL_DB = {
-    "users": {},
-    "bookings": {},
-    "history": [],
-}
 
-# Lazy-initialized Boto3 clients/resources (uses EC2 IAM Role automatically)
-_dynamodb_resource = None
-_sns_client = None
-
-
-def get_dynamodb_resource():
-    """Return a cached Boto3 DynamoDB resource authenticated via IAM Role / env."""
-    global _dynamodb_resource
-    if _dynamodb_resource is None:
-        _dynamodb_resource = boto3.resource("dynamodb", region_name=AWS_REGION)
-    return _dynamodb_resource
+@contextmanager
+def get_db_connection():
+    """Open, commit/rollback, and always close a SQLite connection."""
+    connection = sqlite3.connect(DATABASE_PATH, timeout=30)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
-def get_sns_client():
-    """Return a cached Boto3 SNS client authenticated via IAM Role / env."""
-    global _sns_client
-    if _sns_client is None:
-        _sns_client = boto3.client("sns", region_name=AWS_REGION)
-    return _sns_client
+def init_db():
+    """Create TravelGo tables if they do not already exist."""
+    with get_db_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                email TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS bookings (
+                booking_id TEXT PRIMARY KEY,
+                user_email TEXT NOT NULL,
+                item_id TEXT,
+                travel_date TEXT,
+                status TEXT,
+                created_at TEXT,
+                payload TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bookings_user
+            ON bookings(user_email)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bookings_seats
+            ON bookings(item_id, travel_date, status)
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS history (
+                history_id TEXT PRIMARY KEY,
+                user_email TEXT NOT NULL,
+                timestamp TEXT,
+                payload TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_history_user
+            ON history(user_email)
+        """)
 
 
-def get_table(table_name):
-    """Return a Boto3 DynamoDB Table object."""
-    return get_dynamodb_resource().Table(table_name)
-
-
-# ---------------------------------------------------------------------------
-# DynamoDB Serialization Helpers
-# ---------------------------------------------------------------------------
-def to_dynamo_safe(obj):
-    """Recursively convert float values to Decimal for DynamoDB compatibility."""
-    if isinstance(obj, float):
-        return Decimal(str(round(obj, 2)))
-    if isinstance(obj, dict):
-        return {k: to_dynamo_safe(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [to_dynamo_safe(v) for v in obj]
-    return obj
-
-
-def from_dynamo_safe(obj):
-    """Recursively convert Decimal values back to float/int for templates & JSON."""
-    if isinstance(obj, Decimal):
-        return int(obj) if obj % 1 == 0 else float(obj)
-    if isinstance(obj, dict):
-        return {k: from_dynamo_safe(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [from_dynamo_safe(v) for v in obj]
-    return obj
+init_db()
 
 
 # ---------------------------------------------------------------------------
@@ -672,198 +671,134 @@ def get_catalog_item(item_id, origin="", destination=""):
 
 
 # ---------------------------------------------------------------------------
-# Database Abstraction Layer (DynamoDB via Boto3 or Local Dev Store)
+# SQLite Database Operations
 # ---------------------------------------------------------------------------
-def db_get_user(email):
-    """Fetch a user record from TravelGo_Users by email (Partition Key)."""
-    normalized_email = email.strip().lower()
-    if STORAGE_MODE == "local":
-        return _LOCAL_DB["users"].get(normalized_email)
+def _decode_payload(row):
+    return json.loads(row["payload"]) if row else None
 
-    table = get_table(USERS_TABLE_NAME)
-    resp = table.get_item(Key={"email": normalized_email})
-    item = resp.get("Item")
-    return from_dynamo_safe(item) if item else None
+
+def db_get_user(email):
+    """Fetch a user record by email."""
+    normalized_email = email.strip().lower()
+    with get_db_connection() as connection:
+        row = connection.execute(
+            "SELECT payload FROM users WHERE email = ?", (normalized_email,)
+        ).fetchone()
+    return _decode_payload(row)
 
 
 def db_create_user(user_record):
-    """Insert a new user into TravelGo_Users."""
-    if STORAGE_MODE == "local":
-        _LOCAL_DB["users"][user_record["email"]] = user_record
-        return
-
-    table = get_table(USERS_TABLE_NAME)
-    table.put_item(Item=to_dynamo_safe(user_record))
+    """Insert a new user record."""
+    with get_db_connection() as connection:
+        connection.execute(
+            "INSERT INTO users (email, payload) VALUES (?, ?)",
+            (user_record["email"].strip().lower(), json.dumps(user_record)),
+        )
 
 
 def db_create_booking(booking_record):
-    """Save a new booking into TravelGo_Bookings."""
-    if STORAGE_MODE == "local":
-        _LOCAL_DB["bookings"][booking_record["booking_id"]] = booking_record
-        return
-
-    table = get_table(BOOKINGS_TABLE_NAME)
-    table.put_item(Item=to_dynamo_safe(booking_record))
+    """Save a booking record."""
+    with get_db_connection() as connection:
+        connection.execute(
+            """INSERT INTO bookings
+               (booking_id, user_email, item_id, travel_date, status, created_at, payload)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                booking_record["booking_id"], booking_record["user_email"],
+                booking_record.get("item_id"), booking_record.get("travel_date"),
+                booking_record.get("status"), booking_record.get("created_at"),
+                json.dumps(booking_record),
+            ),
+        )
 
 
 def db_get_booking(booking_id):
-    """Retrieve a single booking from TravelGo_Bookings by booking_id (Partition Key)."""
-    if STORAGE_MODE == "local":
-        return _LOCAL_DB["bookings"].get(booking_id)
-
-    table = get_table(BOOKINGS_TABLE_NAME)
-    resp = table.get_item(Key={"booking_id": booking_id})
-    item = resp.get("Item")
-    return from_dynamo_safe(item) if item else None
+    """Retrieve a booking by its ID."""
+    with get_db_connection() as connection:
+        row = connection.execute(
+            "SELECT payload FROM bookings WHERE booking_id = ?", (booking_id,)
+        ).fetchone()
+    return _decode_payload(row)
 
 
 def db_get_user_bookings(user_email):
-    """Retrieve all bookings belonging to a user, newest first."""
+    """Retrieve all bookings for a user, newest first."""
     normalized_email = user_email.strip().lower()
-    if STORAGE_MODE == "local":
-        items = [
-            b for b in _LOCAL_DB["bookings"].values()
-            if b["user_email"] == normalized_email
-        ]
-    else:
-        table = get_table(BOOKINGS_TABLE_NAME)
-        resp = table.scan(FilterExpression=Attr("user_email").eq(normalized_email))
-        items = [from_dynamo_safe(i) for i in resp.get("Items", [])]
-
-    return sorted(items, key=lambda x: x.get("created_at", ""), reverse=True)
+    with get_db_connection() as connection:
+        rows = connection.execute(
+            "SELECT payload FROM bookings WHERE user_email = ? ORDER BY created_at DESC",
+            (normalized_email,),
+        ).fetchall()
+    return [_decode_payload(row) for row in rows]
 
 
 def db_cancel_booking(booking_id, updated_at):
-    """Update booking status to CANCELLED in TravelGo_Bookings."""
-    if STORAGE_MODE == "local":
-        if booking_id in _LOCAL_DB["bookings"]:
-            _LOCAL_DB["bookings"][booking_id]["status"] = "CANCELLED"
-            _LOCAL_DB["bookings"][booking_id]["updated_at"] = updated_at
-        return
-
-    table = get_table(BOOKINGS_TABLE_NAME)
-    table.update_item(
-        Key={"booking_id": booking_id},
-        UpdateExpression="SET #st = :cancelled, updated_at = :ts",
-        ExpressionAttributeNames={"#st": "status"},
-        ExpressionAttributeValues={":cancelled": "CANCELLED", ":ts": updated_at},
-    )
+    """Mark a booking as cancelled and update its stored payload."""
+    with get_db_connection() as connection:
+        row = connection.execute(
+            "SELECT payload FROM bookings WHERE booking_id = ?", (booking_id,)
+        ).fetchone()
+        if row:
+            booking = _decode_payload(row)
+            booking["status"] = "CANCELLED"
+            booking["updated_at"] = updated_at
+            connection.execute(
+                "UPDATE bookings SET status = ?, payload = ? WHERE booking_id = ?",
+                ("CANCELLED", json.dumps(booking), booking_id),
+            )
 
 
 def db_get_booked_bus_seats(item_id, travel_date):
-    """Return a sorted list of already-reserved seat labels for a bus on a given date."""
-    if STORAGE_MODE == "local":
-        bookings = [
-            b for b in _LOCAL_DB["bookings"].values()
-            if b.get("item_id") == item_id
-            and b.get("travel_date") == travel_date
-            and b.get("status") == "CONFIRMED"
-        ]
-    else:
-        table = get_table(BOOKINGS_TABLE_NAME)
-        resp = table.scan(
-            FilterExpression=(
-                Attr("item_id").eq(item_id)
-                & Attr("travel_date").eq(travel_date)
-                & Attr("status").eq("CONFIRMED")
-            )
-        )
-        bookings = [from_dynamo_safe(i) for i in resp.get("Items", [])]
-
+    """Return confirmed bus seats already reserved for a given date."""
+    with get_db_connection() as connection:
+        rows = connection.execute(
+            """SELECT payload FROM bookings
+               WHERE item_id = ? AND travel_date = ? AND status = 'CONFIRMED'""",
+            (item_id, travel_date),
+        ).fetchall()
     taken = set()
-    for b in bookings:
-        for seat in b.get("selected_seats", []):
-            taken.add(seat)
+    for row in rows:
+        booking = _decode_payload(row)
+        taken.update(booking.get("selected_seats", []))
     return sorted(taken)
 
 
 def db_add_history(history_record):
-    """Write a booking or cancellation audit event to TravelGo_History."""
-    if STORAGE_MODE == "local":
-        _LOCAL_DB["history"].append(history_record)
-        return
-
-    table = get_table(HISTORY_TABLE_NAME)
-    table.put_item(Item=to_dynamo_safe(history_record))
+    """Write a booking or cancellation history event."""
+    with get_db_connection() as connection:
+        connection.execute(
+            "INSERT INTO history (history_id, user_email, timestamp, payload) VALUES (?, ?, ?, ?)",
+            (
+                history_record["history_id"], history_record["user_email"],
+                history_record.get("timestamp"), json.dumps(history_record),
+            ),
+        )
 
 
 def db_get_user_history(user_email):
-    """Retrieve a user's chronological booking history from TravelGo_History."""
+    """Retrieve a user's activity history, newest first."""
     normalized_email = user_email.strip().lower()
-    if STORAGE_MODE == "local":
-        items = [
-            h for h in _LOCAL_DB["history"]
-            if h["user_email"] == normalized_email
-        ]
-    else:
-        table = get_table(HISTORY_TABLE_NAME)
-        resp = table.scan(FilterExpression=Attr("user_email").eq(normalized_email))
-        items = [from_dynamo_safe(i) for i in resp.get("Items", [])]
-
-    return sorted(items, key=lambda x: x.get("timestamp", ""), reverse=True)
+    with get_db_connection() as connection:
+        rows = connection.execute(
+            "SELECT payload FROM history WHERE user_email = ? ORDER BY timestamp DESC",
+            (normalized_email,),
+        ).fetchall()
+    return [_decode_payload(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------
-# Amazon SNS Email Notification Helper
+# Optional Email Notifications
 # ---------------------------------------------------------------------------
 def subscribe_user_to_sns(email):
-    """
-    Optionally subscribe a newly registered user's email to the SNS topic
-    with a FilterPolicy so they receive only their own booking/cancellation emails.
-    """
-    if STORAGE_MODE == "local" or not SNS_TOPIC_ARN:
-        return False
-
-    try:
-        sns = get_sns_client()
-        sns.subscribe(
-            TopicArn=SNS_TOPIC_ARN,
-            Protocol="email",
-            Endpoint=email,
-            Attributes={
-                "FilterPolicy": json.dumps({"user_email": [email]})
-            },
-        )
-        logger.info("SNS email subscription requested for %s", email)
-        return True
-    except (BotoCoreError, ClientError) as exc:
-        logger.warning("Could not auto-subscribe %s to SNS: %s", email, exc)
-        return False
+    """SNS is disabled in the SQLite configuration."""
+    logger.info("SNS is disabled in SQLite mode; no subscription created for %s", email)
+    return False
 
 
 def send_sns_notification(user_email, subject, message_body):
-    """
-    Publish a real-time booking or cancellation notification to Amazon SNS.
-    Includes MessageAttributes for per-user FilterPolicy delivery.
-    Returns (sent: bool, detail: str).
-    """
-    if STORAGE_MODE == "local":
-        logger.info("[LOCAL SNS SIMULATED] To: %s | Subject: %s", user_email, subject)
-        return True, "Simulated SNS email logged (local mode)."
-
-    if not SNS_TOPIC_ARN:
-        logger.info("SNS_TOPIC_ARN not set; skipping SNS publish for %s", user_email)
-        return False, "SNS_TOPIC_ARN not configured; notification skipped."
-
-    try:
-        sns = get_sns_client()
-        response = sns.publish(
-            TopicArn=SNS_TOPIC_ARN,
-            Subject=subject[:100],
-            Message=message_body,
-            MessageAttributes={
-                "user_email": {
-                    "DataType": "String",
-                    "StringValue": user_email,
-                }
-            },
-        )
-        msg_id = response.get("MessageId", "unknown")
-        logger.info("SNS notification published (MessageId=%s) for %s", msg_id, user_email)
-        return True, f"Email notification queued via Amazon SNS (ID: {msg_id})."
-    except (BotoCoreError, ClientError) as exc:
-        logger.error("Amazon SNS publish error: %s", exc)
-        return False, f"SNS notification error: {exc}"
+    """Return a clear status while email/SNS is not configured for SQLite mode."""
+    logger.info("Email notification skipped in SQLite mode for %s: %s", user_email, subject)
+    return False, "Email notifications are currently disabled in SQLite mode."
 
 
 # ---------------------------------------------------------------------------
@@ -988,9 +923,9 @@ def register():
                 flash("Welcome to TravelGo! Your account has been created.", "success")
             return redirect(url_for("index"))
 
-        except (BotoCoreError, ClientError) as exc:
-            logger.error("DynamoDB registration error: %s", exc)
-            flash(f"AWS DynamoDB error during registration: {exc}", "danger")
+        except sqlite3.Error as exc:
+            logger.error("SQLite registration error: %s", exc)
+            flash(f"Database error during registration: {exc}", "danger")
 
     return render_template("register.html")
 
@@ -1022,9 +957,9 @@ def login():
                 return redirect(next_url)
             return redirect(url_for("dashboard"))
 
-        except (BotoCoreError, ClientError) as exc:
-            logger.error("DynamoDB login error: %s", exc)
-            flash(f"AWS DynamoDB error during login: {exc}", "danger")
+        except sqlite3.Error as exc:
+            logger.error("SQLite login error: %s", exc)
+            flash(f"Database error during login: {exc}", "danger")
 
     return render_template("login.html")
 
@@ -1056,7 +991,7 @@ def search():
 
     results = search_catalog(travel_type, origin=origin, destination=destination, tier=tier)
 
-    # For bus searches, attach already-booked seats from DynamoDB
+    # For bus searches, attach already-booked seats from SQLite
     booked_seats_map = {}
     if travel_type == "bus":
         for item in results:
@@ -1064,7 +999,7 @@ def search():
                 booked_seats_map[item["item_id"]] = db_get_booked_bus_seats(
                     item["item_id"], travel_date
                 )
-            except (BotoCoreError, ClientError) as exc:
+            except sqlite3.Error as exc:
                 logger.warning("Could not load bus seats for %s: %s", item["item_id"], exc)
                 booked_seats_map[item["item_id"]] = []
 
@@ -1095,7 +1030,7 @@ def api_bus_seats():
     try:
         booked = db_get_booked_bus_seats(item_id, travel_date)
         return jsonify({"item_id": item_id, "date": travel_date, "booked_seats": booked})
-    except (BotoCoreError, ClientError) as exc:
+    except sqlite3.Error as exc:
         logger.error("Error fetching bus seats: %s", exc)
         return jsonify({"error": str(exc), "booked_seats": []}), 500
 
@@ -1105,7 +1040,7 @@ def api_bus_seats():
 def checkout(item_id):
     """
     Review reservation details on the Booking Summary preview page (GET),
-    or confirm and persist the booking to DynamoDB + trigger Amazon SNS (POST).
+    or confirm and persist the booking to SQLite + trigger Amazon SNS (POST).
     """
     origin = request.values.get("origin", "").strip()
     destination = request.values.get("destination", "").strip()
@@ -1155,7 +1090,7 @@ def checkout(item_id):
     if travel_type == "bus":
         try:
             booked_seats = db_get_booked_bus_seats(item_id, travel_date)
-        except (BotoCoreError, ClientError):
+        except sqlite3.Error:
             booked_seats = []
 
     if request.method == "POST":
@@ -1244,9 +1179,9 @@ def checkout(item_id):
         try:
             db_create_booking(booking_record)
             db_add_history(history_record)
-        except (BotoCoreError, ClientError) as exc:
-            logger.error("DynamoDB booking write failed: %s", exc)
-            flash(f"Could not save booking to DynamoDB: {exc}", "danger")
+        except sqlite3.Error as exc:
+            logger.error("SQLite booking write failed: %s", exc)
+            flash(f"Could not save booking to SQLite: {exc}", "danger")
             return redirect(url_for("search", type=travel_type))
 
         email_subject = f"TravelGo Booking Confirmed: {booking_id}"
@@ -1293,9 +1228,9 @@ def booking_summary(booking_id):
     """Display confirmed or cancelled booking receipt summary."""
     try:
         booking = db_get_booking(booking_id)
-    except (BotoCoreError, ClientError) as exc:
+    except sqlite3.Error as exc:
         logger.error("Error reading booking %s: %s", booking_id, exc)
-        flash(f"AWS DynamoDB error: {exc}", "danger")
+        flash(f"SQLite error: {exc}", "danger")
         return redirect(url_for("dashboard"))
 
     if not booking or booking.get("user_email") != session["user_email"]:
@@ -1308,14 +1243,14 @@ def booking_summary(booking_id):
 @app.route("/dashboard")
 @login_required
 def dashboard():
-    """User dashboard displaying all bookings and activity history from DynamoDB."""
+    """User dashboard displaying all bookings and activity history from SQLite."""
     user_email = session["user_email"]
     try:
         bookings = db_get_user_bookings(user_email)
         history = db_get_user_history(user_email)
-    except (BotoCoreError, ClientError) as exc:
-        logger.error("DynamoDB dashboard error: %s", exc)
-        flash(f"AWS DynamoDB error loading dashboard: {exc}", "danger")
+    except sqlite3.Error as exc:
+        logger.error("SQLite dashboard error: %s", exc)
+        flash(f"SQLite error loading dashboard: {exc}", "danger")
         bookings = []
         history = []
 
@@ -1341,7 +1276,7 @@ def cancel_booking(booking_id):
     """Cancel an existing booking, log to TravelGo_History, and send SNS alert."""
     try:
         booking = db_get_booking(booking_id)
-    except (BotoCoreError, ClientError) as exc:
+    except sqlite3.Error as exc:
         flash(f"Error looking up booking: {exc}", "danger")
         return redirect(url_for("dashboard"))
 
@@ -1367,9 +1302,9 @@ def cancel_booking(booking_id):
             "timestamp": now_iso,
         }
         db_add_history(history_record)
-    except (BotoCoreError, ClientError) as exc:
-        logger.error("DynamoDB cancel error: %s", exc)
-        flash(f"Could not cancel booking in DynamoDB: {exc}", "danger")
+    except sqlite3.Error as exc:
+        logger.error("SQLite cancel error: %s", exc)
+        flash(f"Could not cancel booking in SQLite: {exc}", "danger")
         return redirect(url_for("dashboard"))
 
     email_subject = f"TravelGo Booking Cancelled: {booking_id}"
@@ -1396,13 +1331,9 @@ def health():
             "status": "healthy",
             "service": "TravelGo",
             "storage_mode": STORAGE_MODE,
-            "aws_region": AWS_REGION,
-            "tables": {
-                "users": USERS_TABLE_NAME,
-                "bookings": BOOKINGS_TABLE_NAME,
-                "history": HISTORY_TABLE_NAME,
-            },
-            "sns_configured": bool(SNS_TOPIC_ARN),
+            "database": "SQLite",
+            "database_path": DATABASE_PATH,
+            "email_notifications": "disabled",
         }
     )
 
